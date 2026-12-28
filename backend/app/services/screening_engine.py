@@ -7,22 +7,30 @@ from typing import Callable
 from time import sleep
 
 import numpy as np
-from sqlalchemy import and_, delete, select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.orm import Session, load_only
+from sqlalchemy.orm import Session
 
 from ..models import ConjunctionEvent, TLERecord
 from .bplane_analysis import compute_bplane
-from .covariance_handler import estimate_covariance_from_tle, default_covariance, project_covariance_to_bplane
+from .close_pairs import find_close_pairs
+from .covariance_handler import estimate_covariance_from_tle, project_covariance_to_bplane
 from .orbital_constants import classify_risk, DEFAULT_HBR_KM
 from .pc_calculator import compute_pc_foster, compute_pc_chan, compute_pc_monte_carlo
 from .propagate_engine import PropagateEngine
-from .tca_finder import find_tca_sgp4, find_tca_from_states
+from .tca_finder import find_tca_from_states
 
 logger = logging.getLogger(__name__)
 
 
+# How far either side of the closest approach the stored paths run.
+TRAJECTORY_MINUTES = 45
+
+
 class ScreeningEngine:
+    """Finds close approaches and stores each one twice, once from each satellite's
+    side, so every satellite has a complete list of its own."""
+
     def __init__(self, db: Session, propagate_engine: PropagateEngine):
         self.db = db
         self.propagate_engine = propagate_engine
@@ -33,191 +41,142 @@ class ScreeningEngine:
         days: int = 3,
         progress_callback: Callable[[int, int, int], None] | None = None,
     ) -> list[ConjunctionEvent]:
-        started_at = perf_counter()
-        logger.info(
-            "Screening start: defended_norad_id=%s days=%s",
-            defended_norad_id,
-            days,
-        )
-        defended = self.db.execute(
-            select(TLERecord)
-            .options(
-                load_only(
-                    TLERecord.norad_id,
-                    TLERecord.line1,
-                    TLERecord.line2,
-                    TLERecord.inclination_deg,
-                    TLERecord.mean_motion,
-                    TLERecord.updated_at,
-                    TLERecord.bstar,
-                )
-            )
-            .where(TLERecord.norad_id == defended_norad_id)
-        ).scalar_one_or_none()
-        if defended is None:
+        """Screen one satellite against every other."""
+        records = self._load_records()
+        if all(record.norad_id != defended_norad_id for record in records):
             logger.warning("Screening aborted: defended asset %s not found", defended_norad_id)
             return []
-
-        query_started = perf_counter()
-        candidates = self.db.execute(
-            select(TLERecord)
-            .options(
-                load_only(
-                    TLERecord.norad_id,
-                    TLERecord.line1,
-                    TLERecord.line2,
-                    TLERecord.updated_at,
-                    TLERecord.bstar,
-                )
-            )
-            .where(
-                and_(
-                    TLERecord.norad_id != defended_norad_id,
-                    TLERecord.inclination_deg.between(
-                        defended.inclination_deg - 5.0, defended.inclination_deg + 5.0
-                    ),
-                    TLERecord.mean_motion.between(
-                        defended.mean_motion - 0.6, defended.mean_motion + 0.6
-                    ),
-                )
-            )
-        ).scalars().all()
-        logger.info(
-            "Screening candidates loaded: defended_norad_id=%s candidates=%s query_ms=%.1f",
-            defended_norad_id,
-            len(candidates),
-            (perf_counter() - query_started) * 1000.0,
-        )
-        if progress_callback is not None:
-            progress_callback(0, len(candidates), 0)
-
-        propagate_started = perf_counter()
-        start = datetime.utcnow()
-        pre = self.propagate_engine.propagate(defended.line1, defended.line2, start=start)
-        logger.info(
-            "Screening defended propagation complete: defended_norad_id=%s samples=%s elapsed_ms=%.1f",
-            defended_norad_id,
-            len(pre),
-            (perf_counter() - propagate_started) * 1000.0,
+        self._screen(records, days, defended_norad_id, progress_callback)
+        return list(
+            self.db.execute(
+                select(ConjunctionEvent).where(ConjunctionEvent.defended_norad_id == defended_norad_id)
+            ).scalars()
         )
 
-        created: list[ConjunctionEvent] = []
-        cutoff = start + timedelta(days=days)
-        progress_stride = max(1, len(candidates) // 50)
-        for idx, candidate in enumerate(candidates, start=1):
-            intr = self.propagate_engine.propagate(candidate.line1, candidate.line2, start=start)
-            event = self._closest_approach(
-                defended_norad_id, candidate.norad_id,
-                defended, candidate,
-                pre, intr, cutoff,
-            )
-            if event:
-                created.append(event)
-            if idx == 1 or idx == len(candidates) or idx % progress_stride == 0:
-                logger.info(
-                    "Screening progress: defended_norad_id=%s processed=%s/%s hits=%s elapsed_s=%.1f",
-                    defended_norad_id,
-                    idx,
-                    len(candidates),
-                    len(created),
-                    perf_counter() - started_at,
-                )
-                if progress_callback is not None:
-                    progress_callback(idx, len(candidates), len(created))
+    def screen_catalogue(self, days: int = 3) -> int:
+        """Screen every satellite against every other. Returns the number of close pairs."""
+        return self._screen(self._load_records(), days)
 
-        write_started = perf_counter()
-        self._replace_events_for_asset(defended_norad_id, created)
-        stored_events = self.db.execute(
-            select(ConjunctionEvent).where(ConjunctionEvent.defended_norad_id == defended_norad_id)
-        ).scalars().all()
+    def _load_records(self) -> list[TLERecord]:
+        return list(self.db.execute(select(TLERecord).order_by(TLERecord.norad_id)).scalars())
+
+    def _screen(
+        self,
+        records: list[TLERecord],
+        days: int,
+        only_norad_id: int | None = None,
+        progress_callback: Callable[[int, int, int], None] | None = None,
+    ) -> int:
+        started_at = perf_counter()
+        only = None
+        if only_norad_id is not None:
+            only = next(i for i, record in enumerate(records) if record.norad_id == only_norad_id)
+        others = len(records) - 1
+
+        passes = find_close_pairs(
+            [(record.line1, record.line2) for record in records],
+            datetime.utcnow(),
+            days,
+            only=only,
+            keep_coorbiting=[i for i, record in enumerate(records) if record.is_synthetic],
+            progress=(
+                None
+                if progress_callback is None
+                else lambda done, hits: progress_callback(int(done * others), others, hits)
+            ),
+        )
+        events = []
+        for close in passes:
+            events += self._events_for_pass(records[close.first], records[close.second], close.tca)
+        self._store_events(events, only_norad_id)
         logger.info(
-            "Screening complete: defended_norad_id=%s events=%s total_s=%.1f write_ms=%.1f",
-            defended_norad_id,
-            len(stored_events),
+            "Screening complete: satellites=%s only=%s days=%s close_pairs=%s total_s=%.1f",
+            len(records),
+            only_norad_id,
+            days,
+            len(passes),
             perf_counter() - started_at,
-            (perf_counter() - write_started) * 1000.0,
         )
-        return stored_events
+        return len(passes)
 
-    def _replace_events_for_asset(self, defended_norad_id: int, events: list[ConjunctionEvent]) -> None:
+    def _store_events(self, events: list[ConjunctionEvent], only_norad_id: int | None) -> None:
+        """Replace stored events, keeping the row of any pair that is still close.
+
+        Open pages and running avoidance plans refer to events by id.
+        """
+        columns = [c.key for c in ConjunctionEvent.__table__.columns if c.key != "id"]
         attempts = 3
-        for idx in range(attempts):
+        for attempt in range(attempts):
             try:
-                self.db.execute(
-                    delete(ConjunctionEvent).where(
-                        ConjunctionEvent.defended_norad_id == defended_norad_id
+                query = select(ConjunctionEvent)
+                if only_norad_id is not None:
+                    query = query.where(
+                        or_(
+                            ConjunctionEvent.defended_norad_id == only_norad_id,
+                            ConjunctionEvent.intruder_norad_id == only_norad_id,
+                        )
                     )
-                )
+                stored = {
+                    (row.defended_norad_id, row.intruder_norad_id): row
+                    for row in self.db.execute(query).scalars()
+                }
                 for event in events:
-                    self.db.add(event)
+                    row = stored.pop((event.defended_norad_id, event.intruder_norad_id), None)
+                    if row is None:
+                        self.db.add(ConjunctionEvent(**{c: getattr(event, c) for c in columns}))
+                    else:
+                        for column in columns:
+                            setattr(row, column, getattr(event, column))
+                for row in stored.values():
+                    self.db.delete(row)
                 self.db.commit()
                 return
             except OperationalError as exc:
                 self.db.rollback()
-                if "database is locked" not in str(exc).lower() or idx == attempts - 1:
+                if "database is locked" not in str(exc).lower() or attempt == attempts - 1:
                     raise
-                sleep(0.5 * (idx + 1))
+                sleep(0.5 * (attempt + 1))
 
-    def _closest_approach(
+    def _events_for_pass(
+        self, first: TLERecord, second: TLERecord, near: datetime
+    ) -> list[ConjunctionEvent]:
+        """The event from each satellite's side, for a pass around ``near``."""
+        start = near - timedelta(minutes=TRAJECTORY_MINUTES)
+        window = timedelta(minutes=2 * TRAJECTORY_MINUTES)
+        first_path = self.propagate_engine.propagate(first.line1, first.line2, start, window)
+        second_path = self.propagate_engine.propagate(second.line1, second.line2, start, window)
+        if len(first_path) != len(second_path) or not first_path:
+            return []  # One of the orbits decays inside the window.
+        return [
+            self._build_event(first, second, first_path, second_path, near),
+            self._build_event(second, first, second_path, first_path, near),
+        ]
+
+    def _build_event(
         self,
-        defended_norad_id: int,
-        intruder_norad_id: int,
         defended_tle: TLERecord,
         intruder_tle: TLERecord,
         defended_samples: list[dict],
         intruder_samples: list[dict],
-        cutoff: datetime,
-    ) -> ConjunctionEvent | None:
-        # Phase 1: coarse scan using SGP4 samples to find close approaches
-        sample_count = min(len(defended_samples), len(intruder_samples))
-        if sample_count == 0:
-            return None
+        near: datetime,
+    ) -> ConjunctionEvent:
+        # Look only next to the pass: the path also covers earlier ones, possibly already over.
+        start = near - timedelta(minutes=TRAJECTORY_MINUTES)
+        resolution = self.propagate_engine.resolution_seconds
+        middle = round(TRAJECTORY_MINUTES * 60 / resolution)
+        nearby = slice(max(0, middle - 2), middle + 3)
 
-        d_pos = np.array([s["position_km"] for s in defended_samples[:sample_count]])
-        i_pos = np.array([s["position_km"] for s in intruder_samples[:sample_count]])
-        d_vel = np.array([s["velocity_kms"] for s in defended_samples[:sample_count]])
-        i_vel = np.array([s["velocity_kms"] for s in intruder_samples[:sample_count]])
+        def states(samples: list[dict], key: str) -> np.ndarray:
+            return np.array([sample[key] for sample in samples[nearby]])
 
-        # Filter to cutoff
-        cutoff_idx = sample_count
-        for i in range(sample_count):
-            t = datetime.fromisoformat(defended_samples[i]["t"].replace("Z", ""))
-            if t > cutoff:
-                cutoff_idx = i
-                break
-
-        if cutoff_idx == 0:
-            return None
-
-        d_pos = d_pos[:cutoff_idx]
-        i_pos = i_pos[:cutoff_idx]
-        d_vel = d_vel[:cutoff_idx]
-        i_vel = i_vel[:cutoff_idx]
-
-        # GPU-accelerated distance computation when available
-        from .compute_backend import get_xp, asnumpy
-        xp = get_xp()
-        d_pos_xp = xp.asarray(d_pos)
-        i_pos_xp = xp.asarray(i_pos)
-        distances_xp = xp.linalg.norm(d_pos_xp - i_pos_xp, axis=1)
-        min_idx = int(xp.argmin(distances_xp))
-        min_distance = float(distances_xp[min_idx])
-        distances = asnumpy(distances_xp)
-
-        if min_distance > 10.0:
-            return None
-
-        # Phase 2: refine TCA using root-finding on state vectors
-        start_epoch = datetime.fromisoformat(defended_samples[0]["t"].replace("Z", ""))
-        times = np.array([
-            (datetime.fromisoformat(defended_samples[i]["t"].replace("Z", "")) - start_epoch).total_seconds()
-            for i in range(cutoff_idx)
-        ])
-
-        tca = find_tca_from_states(times, d_pos, d_vel, i_pos, i_vel, start_epoch)
-        if tca is None:
-            return None
-
+        tca = find_tca_from_states(
+            np.arange(len(defended_samples))[nearby] * float(resolution),
+            states(defended_samples, "position_km"),
+            states(defended_samples, "velocity_kms"),
+            states(intruder_samples, "position_km"),
+            states(intruder_samples, "velocity_kms"),
+            start,
+        )
         miss_distance = tca.miss_distance_km
         rel_speed = tca.relative_speed_kms
         risk_tier = self._risk_tier(miss_distance)
@@ -246,19 +205,16 @@ class ScreeningEngine:
 
         risk_level = classify_risk(pc_foster_result.pc)
 
-        # Trajectory window around TCA for visualization
-        lo = max(0, min_idx - 45)
-        hi = min(cutoff_idx, min_idx + 45)
-
         return ConjunctionEvent(
-            defended_norad_id=defended_norad_id,
-            intruder_norad_id=intruder_norad_id,
+            defended_norad_id=defended_tle.norad_id,
+            intruder_norad_id=intruder_tle.norad_id,
             tca_utc=tca.tca_epoch,
             miss_distance_km=miss_distance,
             relative_velocity_kms=rel_speed,
+            created_at=datetime.utcnow(),
             risk_tier=risk_tier,
-            pre_trajectory=defended_samples[lo:hi],
-            intruder_trajectory=intruder_samples[lo:hi],
+            pre_trajectory=defended_samples,
+            intruder_trajectory=intruder_samples,
             # High-fidelity fields
             propagation_method="sgp4",
             covariance_source=cov_d.source,

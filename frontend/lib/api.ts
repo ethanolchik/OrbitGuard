@@ -135,6 +135,8 @@ export type ConjunctionLink = {
 export type CatalogPositionsResponse = {
   satellites: SatellitePosition[];
   links: ConjunctionLink[];
+  /** True while close approaches are still being worked out. */
+  screening?: boolean;
 };
 
 export type OrbitPathResponse = {

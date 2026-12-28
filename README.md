@@ -4,7 +4,7 @@ OrbitGuard is a public-data powered satellite conjunction screening, collision p
 
 ## Capabilities
 
-- **TLE Ingestion:** Automatic ingestion from CelesTrak (every 6 hours) with manual refresh
+- **TLE Ingestion:** Automatic ingestion from CelesTrak (every 6 hours) with manual refresh, then screening of every satellite against every other
 - **SGP4 Propagation:** TLE-based orbit propagation over configurable windows
 - **Cowell Numerical Propagation:** High-fidelity propagation with J2-J6 harmonics, drag, SRP perturbations
 - **TCA Root-Finding:** Sub-second precision closest approach detection using Brent's method

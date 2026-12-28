@@ -42,6 +42,43 @@ class TCAResult:
     tca_offset_seconds: float
 
 
+def to_julian(dt: datetime) -> tuple[float, float]:
+    """Julian date and day fraction for a UTC datetime."""
+    return jday(dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second + dt.microsecond / 1e6)
+
+
+def _hermite(dt, r0, v0, r1, v1, u):
+    """Position and velocity a fraction ``u`` of the way between two states."""
+    c1, c2 = v0 * dt, 3 * (r1 - r0) - (2 * v0 + v1) * dt
+    c3 = 2 * (r0 - r1) + (v0 + v1) * dt
+    return r0 + u * (c1 + u * (c2 + u * c3)), (c1 + u * (2 * c2 + 3 * u * c3)) / dt
+
+
+def refine_crossings(
+    dt: float, r0: np.ndarray, v0: np.ndarray, r1: np.ndarray, v1: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Solve for closest approach inside many sample intervals at once.
+
+    Takes relative states at both ends of each interval, shape (K, 3), where the
+    objects are approaching at the start and separating by the end. A cubic Hermite
+    curve through them follows orbital curvature, which a straight line misses by
+    about 7 km over a minute.
+
+    Returns the fraction of the interval, relative position and relative velocity.
+    """
+    def state(u: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        return _hermite(dt, r0, v0, r1, v1, u[:, None])
+
+    low, high = np.zeros(len(r0)), np.ones(len(r0))
+    for _ in range(40):
+        middle = (low + high) / 2
+        position, velocity = state(middle)
+        approaching = np.einsum("ij,ij->i", position, velocity) < 0
+        low, high = np.where(approaching, middle, low), np.where(approaching, high, middle)
+    fraction = (low + high) / 2
+    return fraction, *state(fraction)
+
+
 def _sgp4_state_at(sat: Satrec, dt: datetime) -> tuple[np.ndarray, np.ndarray]:
     """Get position and velocity from SGP4 at a given datetime.
 
@@ -227,7 +264,7 @@ def find_tca_from_states(
 ) -> Optional[TCAResult]:
     """Find TCA from pre-computed state vector arrays.
 
-    Uses interpolation and root-finding on r_rel · v_rel = 0.
+    Uses cubic interpolation and root-finding on r_rel · v_rel = 0.
 
     Parameters:
         times: Time offsets from epoch [s], shape (N,).
@@ -256,40 +293,36 @@ def find_tca_from_states(
 
     min_idx = int(np.argmin(distances))
 
-    # Find sign changes
+    # Solve inside every interval where the objects go from approaching to separating.
     best_tca = None
-    for i in range(len(dot_products) - 1):
-        if dot_products[i] < 0 and dot_products[i + 1] >= 0:
-            # Linear interpolation for initial guess
-            f0, f1 = dot_products[i], dot_products[i + 1]
-            t0, t1 = times[i], times[i + 1]
-            t_interp = t0 - f0 * (t1 - t0) / (f1 - f0)
+    crossings = np.flatnonzero((dot_products[:-1] < 0) & (dot_products[1:] >= 0))
+    if len(crossings):
+        i, j = crossings, crossings + 1
+        spans = (times[j] - times[i])[:, None]
+        rel_r = positions_primary - positions_secondary
+        rel_v = velocities_primary - velocities_secondary
+        # Work in units of each interval's length so uneven sampling is fine.
+        fraction, r, v = refine_crossings(1.0, rel_r[i], rel_v[i] * spans, rel_r[j], rel_v[j] * spans)
+        k = int(np.argmin(np.linalg.norm(r, axis=1)))
+        i, span, u = int(crossings[k]), float(spans[k, 0]), float(fraction[k])
 
-            # Interpolate states at refined time
-            alpha = (t_interp - t0) / (t1 - t0) if t1 != t0 else 0.5
-            r1 = positions_primary[i] + alpha * (positions_primary[i + 1] - positions_primary[i])
-            v1 = velocities_primary[i] + alpha * (velocities_primary[i + 1] - velocities_primary[i])
-            r2 = positions_secondary[i] + alpha * (positions_secondary[i + 1] - positions_secondary[i])
-            v2 = velocities_secondary[i] + alpha * (velocities_secondary[i + 1] - velocities_secondary[i])
+        def state(positions: np.ndarray, velocities: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            return _hermite(span, positions[i], velocities[i], positions[i + 1], velocities[i + 1], u)
 
-            miss_vec = r1 - r2
-            miss_dist = float(np.linalg.norm(miss_vec))
-            rel_speed = float(np.linalg.norm(v1 - v2))
-
-            candidate = TCAResult(
-                tca_epoch=epoch + timedelta(seconds=float(t_interp)),
-                miss_distance_km=miss_dist,
-                miss_vector_km=miss_vec,
-                relative_speed_kms=rel_speed,
-                r_primary_km=r1,
-                v_primary_kms=v1,
-                r_secondary_km=r2,
-                v_secondary_kms=v2,
-                tca_offset_seconds=float(t_interp),
-            )
-
-            if best_tca is None or miss_dist < best_tca.miss_distance_km:
-                best_tca = candidate
+        r1, v1 = state(positions_primary, velocities_primary)
+        r2, v2 = state(positions_secondary, velocities_secondary)
+        offset = float(times[i]) + u * span
+        best_tca = TCAResult(
+            tca_epoch=epoch + timedelta(seconds=offset),
+            miss_distance_km=float(np.linalg.norm(r1 - r2)),
+            miss_vector_km=r1 - r2,
+            relative_speed_kms=float(np.linalg.norm(v1 - v2)),
+            r_primary_km=r1,
+            v_primary_kms=v1,
+            r_secondary_km=r2,
+            v_secondary_kms=v2,
+            tca_offset_seconds=offset,
+        )
 
     if best_tca is None and len(times) > 0:
         # Fallback to coarse minimum

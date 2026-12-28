@@ -10,10 +10,16 @@ class PropagateEngine:
         self.horizon_days = horizon_days
         self.resolution_seconds = resolution_seconds
 
-    def propagate(self, line1: str, line2: str, start: datetime | None = None) -> list[dict]:
+    def propagate(
+        self,
+        line1: str,
+        line2: str,
+        start: datetime | None = None,
+        duration: timedelta | None = None,
+    ) -> list[dict]:
         sat = Satrec.twoline2rv(line1, line2)
         start_time = start or datetime.utcnow()
-        end = start_time + timedelta(days=self.horizon_days)
+        end = start_time + (duration or timedelta(days=self.horizon_days))
 
         samples: list[dict] = []
         current = start_time

@@ -9,7 +9,8 @@ from sqlalchemy import text
 from .api import router
 from .config import settings
 from .db import Base, SessionLocal, engine
-from .services.ingest_service import IngestService, TLESourceError
+from .services.catalogue_refresh import refresh_catalogue
+from .services.ingest_service import TLESourceError
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -39,8 +40,7 @@ async def ingestion_loop() -> None:
     while True:
         db = SessionLocal()
         try:
-            count = await IngestService(db).ingest_latest_tles()
-            logger.info("Ingested %s TLE records", count)
+            await refresh_catalogue(db)
         except TLESourceError as exc:
             logger.warning("Ingestion skipped: %s", exc)
             db.rollback()

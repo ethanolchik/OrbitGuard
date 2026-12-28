@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timedelta
 import logging
 from threading import Lock
@@ -5,8 +6,8 @@ from time import perf_counter
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
-from sqlalchemy import or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, defer
 
 from .config import settings
 from .db import get_session
@@ -38,6 +39,7 @@ from .schemas import (
     TradeStudyResponse,
 )
 from .services.avoidance_simulator import AvoidanceSimulator
+from .services.catalogue_refresh import is_refreshing, refresh_catalogue
 from .services.congestion_analyser import CongestionAnalyser
 from .services.ingest_service import IngestService, TLESourceError
 from .services.propagate_engine import PropagateEngine
@@ -115,10 +117,7 @@ def _asset_events_in_window(db: Session, norad_id: int, days: int) -> list[Conju
     window_end = now + timedelta(days=days)
     return db.execute(
         select(ConjunctionEvent).where(
-            or_(
-                ConjunctionEvent.defended_norad_id == norad_id,
-                ConjunctionEvent.intruder_norad_id == norad_id,
-            ),
+            ConjunctionEvent.defended_norad_id == norad_id,
             ConjunctionEvent.tca_utc >= now,
             ConjunctionEvent.tca_utc <= window_end,
         )
@@ -318,7 +317,15 @@ def _create_custom_satellite_record(db: Session, payload: CustomSatelliteRequest
 def _select_satellite_ids_with_pairs(
     db: Session, limit: int, include_norad_id: int | None = None
 ) -> tuple[list[int], list[ConjunctionEvent]]:
-    events = db.execute(select(ConjunctionEvent)).scalars().all()
+    # Each pair is stored from both sides; one is enough here.
+    events = db.execute(
+        select(ConjunctionEvent)
+        .options(defer(ConjunctionEvent.pre_trajectory), defer(ConjunctionEvent.intruder_trajectory))
+        .where(
+            ConjunctionEvent.defended_norad_id < ConjunctionEvent.intruder_norad_id,
+            ConjunctionEvent.tca_utc >= datetime.utcnow(),
+        )
+    ).scalars().all()
     if not events:
         ids = db.execute(select(TLERecord.norad_id).limit(limit)).scalars().all()
         return list(ids), []
@@ -418,9 +425,12 @@ def catalog(limit: int = Query(default=200, ge=1, le=5000), db: Session = Depend
 
 @router.post("/ingest/refresh")
 async def refresh_ingest(db: Session = Depends(get_session)):
-    service = IngestService(db)
     try:
-        count = await service.ingest_latest_tles()
+        count = await refresh_catalogue(db)
+        if count is None:  # Already running: wait for that one rather than starting another.
+            while is_refreshing():
+                await asyncio.sleep(0.5)
+            count = db.scalar(select(func.count()).select_from(TLERecord)) or 0
         return {"ingested": count, "timestamp": datetime.utcnow()}
     except TLESourceError as exc:
         raise HTTPException(status_code=502, detail=f"Ingestion upstream error: {exc}")
@@ -823,10 +833,7 @@ def list_custom_satellites(db: Session = Depends(get_session)):
     result = []
     for rec in records:
         count = db.execute(
-            select(func.count()).where(
-                (ConjunctionEvent.defended_norad_id == rec.norad_id)
-                | (ConjunctionEvent.intruder_norad_id == rec.norad_id)
-            )
+            select(func.count()).where(ConjunctionEvent.defended_norad_id == rec.norad_id)
         ).scalar() or 0
         result.append(
             CustomSatelliteListItem(
@@ -1090,7 +1097,7 @@ def catalog_positions(
         include_norad_id=focus_norad_id,
     )
     if not selected_ids:
-        return CatalogPositionsResponse(satellites=[], links=[])
+        return CatalogPositionsResponse(satellites=[], links=[], screening=is_refreshing())
 
     records = db.execute(
         select(TLERecord).where(TLERecord.norad_id.in_(selected_ids))
@@ -1133,7 +1140,7 @@ def catalog_positions(
         for event in selected_events
     ]
 
-    return CatalogPositionsResponse(satellites=result, links=links)
+    return CatalogPositionsResponse(satellites=result, links=links, screening=is_refreshing())
 
 
 @router.get("/congestion", response_model=CongestionResponse)

@@ -166,6 +166,7 @@ export function DashboardClient() {
   const [showConjDetailFloat, setShowConjDetailFloat] = useState(false);
   const [showCongFloat, setShowCongFloat] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [screening, setScreening] = useState(false);
   const [refreshMessage, setRefreshMessage] = useState<string | null>(null);
   const [plan, setPlan] = useState<AvoidancePlan | null>(null);
   const [planLoading, setPlanLoading] = useState(false);
@@ -221,6 +222,7 @@ export function DashboardClient() {
         ]);
         setSatellites(positions.satellites);
         setLinks(positions.links);
+        setScreening(Boolean(positions.screening));
         setBands(congestion.bands);
         setError(null);
       } catch {
@@ -231,6 +233,22 @@ export function DashboardClient() {
     }
     load();
   }, []);
+
+  // After a cold start the backend is still finding close approaches, so check back.
+  useEffect(() => {
+    if (!screening) return;
+    const interval = window.setInterval(() => {
+      Promise.all([getCatalogPositions(500), getCongestion()])
+        .then(([positions, congestion]) => {
+          setSatellites(positions.satellites);
+          setLinks(positions.links);
+          setBands(congestion.bands);
+          setScreening(Boolean(positions.screening));
+        })
+        .catch(() => {});
+    }, 5000);
+    return () => window.clearInterval(interval);
+  }, [screening]);
 
   useEffect(() => {
     return () => {
@@ -307,6 +325,7 @@ export function DashboardClient() {
       const [positions, congestion] = await Promise.all([getCatalogPositions(500), getCongestion()]);
       setSatellites(positions.satellites);
       setLinks(positions.links);
+      setScreening(Boolean(positions.screening));
       setBands(congestion.bands);
       setError(null);
       setRefreshMessage('Refresh complete');
@@ -517,7 +536,7 @@ export function DashboardClient() {
           className={showAtRiskOnly ? 'btn-active' : undefined}
           onClick={() => setShowAtRiskOnly(true)}
         >
-          AT RISK ({loading ? '…' : atRiskCount})
+          AT RISK ({loading || (screening && atRiskCount === 0) ? '…' : atRiskCount})
         </button>
 
         {/* Add satellite CTA */}

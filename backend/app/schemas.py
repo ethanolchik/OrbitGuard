@@ -139,6 +139,7 @@ class CatalogPosition(BaseModel):
 class CatalogPositionsResponse(BaseModel):
     satellites: list[CatalogPosition]
     links: list[ConjunctionLink]
+    screening: bool = False  # True while close approaches are still being worked out.
 
 
 class OrbitPathResponse(BaseModel):
