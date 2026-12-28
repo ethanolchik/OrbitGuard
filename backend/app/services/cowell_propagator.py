@@ -10,6 +10,7 @@ Reference: Vallado (2013), "Fundamentals of Astrodynamics and Applications"
 """
 from __future__ import annotations
 
+import math
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -42,38 +43,31 @@ def _j2_j6_acceleration(r_vec: np.ndarray, config: PropagationConfig) -> np.ndar
 
     Reference: Vallado (2013), Eq. 8-25 through 8-30.
     """
-    a = np.zeros(3)
     if not config.use_j2_j6:
-        return a
+        return np.zeros(3)
 
-    r = np.linalg.norm(r_vec)
-    x, y, z = r_vec
+    # Plain floats: this runs tens of thousands of times per plan, and numpy is
+    # slow on three-element arrays.
+    x, y, z = map(float, r_vec)
+    r = math.sqrt(x * x + y * y + z * z)
     s = z / r  # sine of geocentric latitude
     s2 = s * s
     re_over_r = R_EARTH_KM / r
     mu_over_r3 = GM_EARTH_KM3_S2 / r**3
 
-    # J2
     c2 = -1.5 * J2 * mu_over_r3 * re_over_r**2
-    a += c2 * np.array([x * (1 - 5 * s2), y * (1 - 5 * s2), z * (3 - 5 * s2)])
-
-    # J3
     c3 = -2.5 * J3 * mu_over_r3 * re_over_r**3
-    a += c3 * np.array([
-        x * s * (3 - 7 * s2),
-        y * s * (3 - 7 * s2),
-        r * (6 * s2 - 7 * s2 * s2 - 0.6),
-    ])
-
-    # J4
     c4 = 1.875 * J4 * mu_over_r3 * re_over_r**4
-    a += c4 * np.array([
-        x * (1 - 14 * s2 + 21 * s2 * s2),
-        y * (1 - 14 * s2 + 21 * s2 * s2),
-        z * (5 - 70 / 3 * s2 + 21 * s2 * s2),
-    ])
 
-    return a
+    # Along x and y the three terms share one factor.
+    xy = c2 * (1 - 5 * s2) + c3 * s * (3 - 7 * s2) + c4 * (1 - 14 * s2 + 21 * s2 * s2)
+    return np.array([
+        x * xy,
+        y * xy,
+        c2 * z * (3 - 5 * s2)
+        + c3 * r * (6 * s2 - 7 * s2 * s2 - 0.6)
+        + c4 * z * (5 - 70 / 3 * s2 + 21 * s2 * s2),
+    ])
 
 
 def _drag_acceleration(
@@ -154,7 +148,7 @@ def _equations_of_motion(
     """
     r_vec = state[:3]
     v_vec = state[3:]
-    r = np.linalg.norm(r_vec)
+    r = math.sqrt(r_vec[0] ** 2 + r_vec[1] ** 2 + r_vec[2] ** 2)
 
     # Two-body acceleration
     a = -GM_EARTH_KM3_S2 / (r * r * r) * r_vec

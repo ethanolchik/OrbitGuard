@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import lru_cache
 from typing import Optional, Literal
 
 import numpy as np
@@ -106,6 +107,27 @@ def tsiolkovsky_fuel_cost(
     return mass_kg * (1.0 - np.exp(-delta_v_mps / ve))
 
 
+@lru_cache(maxsize=32)
+def _unburned_drift(
+    line1: str, line2: str, burn_epoch: datetime, duration_s: float, step_seconds: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """How far the numerical path strays from SGP4 when there is no burn."""
+    from .cowell_propagator import propagate_cowell
+
+    sat = Satrec.twoline2rv(line1, line2)
+    config = PropagationConfig(
+        step_seconds=step_seconds, use_drag=False, use_srp=False, use_third_body=False
+    )
+    times, positions, velocities = propagate_cowell(
+        *_sgp4_state_at(sat, burn_epoch), duration_s, config, step_seconds
+    )
+    states = [_sgp4_state_at(sat, burn_epoch + timedelta(seconds=float(t))) for t in times]
+    return (
+        np.asarray(positions) - np.array([r for r, _ in states]),
+        np.asarray(velocities) - np.array([v for _, v in states]),
+    )
+
+
 def apply_impulsive_burn_sgp4(
     line1: str,
     line2: str,
@@ -170,6 +192,11 @@ def apply_impulsive_burn_sgp4(
     times, positions, velocities = propagate_cowell(
         r0, v0_new, duration_s, config, step_seconds
     )
+    # The two propagators drift kilometres apart on their own, which would swamp the
+    # effect of a small burn. So apply only the change the burn makes to the SGP4 path.
+    drift_r, drift_v = _unburned_drift(line1, line2, burn_epoch, duration_s, step_seconds)
+    positions = positions - drift_r[: len(times)]
+    velocities = velocities - drift_v[: len(times)]
 
     samples = []
     for i in range(len(times)):

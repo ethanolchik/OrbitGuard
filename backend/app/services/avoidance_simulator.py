@@ -16,7 +16,7 @@ from time import perf_counter
 from typing import Optional
 
 import numpy as np
-from scipy.optimize import minimize
+from scipy.optimize import minimize_scalar
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -49,10 +49,13 @@ class OptimizationCancelled(Exception):
 # Coarse grid delta-v ladder (m/s)
 _DV_LADDER = [0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0]
 _FAST_OPT_STEP_SECONDS = 300.0
-_FAST_OPT_POST_PAD_HOURS = 6.0
 _FINAL_PATH_STEP_SECONDS = 45.0
-_FINAL_PATH_POST_PAD_HOURS = 24.0
+# Look this far past the close pass, in the search as well as the final path: a burn
+# can set up another one later.
+_POST_PAD_HOURS = 24.0
 _SAFETY_MISS_FLOOR_KM = 5.0
+_TARGET_MISS_KM = 10.0  # Past this, a bigger burn only wastes fuel.
+_MAX_FINALISTS = 20
 _HARD_COLLISION_MISS_KM = 1.0
 _HARD_COLLISION_PC = 1e-3
 _ALLOWED_PC_BASE = 1e-4
@@ -88,6 +91,12 @@ class _EventContext:
     tca: TCAResult
     cov_secondary: object
     pre_pc: float
+
+
+def _burn_score(miss_km: float, dv_fraction: float, weight_miss: float, weight_dv: float) -> float:
+    """Lower is better: the smallest burn that opens a comfortable gap."""
+    shortfall = max(0.0, 1.0 - miss_km / _TARGET_MISS_KM)
+    return weight_miss * shortfall + weight_dv * dv_fraction
 
 
 class AvoidanceSimulator:
@@ -628,8 +637,8 @@ class AvoidanceSimulator:
         n_evaluated = 0
 
         for direction, rtn_unit in BURN_DIRECTIONS.items():
-            for dv in dv_ladder:
-                for lead_h in lead_times:
+            for lead_h in lead_times:
+                for step, dv in enumerate(dv_ladder, start=1):
                     n_evaluated += 1
                     try:
                         result = simulate_maneuver(
@@ -639,15 +648,12 @@ class AvoidanceSimulator:
                             cov_d, cov_i,
                             pre_pc_override=pre_pc_ref,
                             propagation_step_seconds=_FAST_OPT_STEP_SECONDS,
-                            post_tca_pad_hours=_FAST_OPT_POST_PAD_HOURS,
+                            post_tca_pad_hours=_POST_PAD_HOURS,
                             store_post_trajectory=False,
                         )
                         # Scoring: lower is better
-                        # Normalize miss distance improvement (negative = good)
-                        miss_improvement = -(result.post_miss_distance_km - tca.miss_distance_km)
-                        score = (
-                            -weight_miss * miss_improvement
-                            + weight_dv * (dv / max_delta_v_mps)
+                        score = _burn_score(
+                            result.post_miss_distance_km, dv / max_delta_v_mps, weight_miss, weight_dv
                         )
                         # Penalize if Pc actually increased
                         if result.post_pc > (target_event.pc_foster or 1.0):
@@ -677,11 +683,14 @@ class AvoidanceSimulator:
                         continue
                     if (n_evaluated % 25) == 0:
                         _update_progress("stage_a", done=n_evaluated)
+                    if result.post_miss_distance_km >= _TARGET_MISS_KM:
+                        n_evaluated += len(dv_ladder) - step
+                        break  # Bigger burns only cost more from here.
 
         _update_progress("stage_a", done=n_evaluated, force=True)
 
         logger.info(
-            "Stage A complete: evaluated=%s viable=%s elapsed_s=%.2f",
+            "Stage A complete: covered=%s simulated=%s elapsed_s=%.2f",
             n_evaluated, len(candidates), perf_counter() - stage_a_start,
         )
 
@@ -728,7 +737,7 @@ class AvoidanceSimulator:
         # Safety gate: choose the best candidate that stays safe across all
         # event contexts (not only the top-priority event).
         finalist_map: dict[tuple[str, int, int], _CandidateScore] = {}
-        for cand in [*top_candidates, *refined_candidates]:
+        for cand in [*candidates[:_MAX_FINALISTS], *refined_candidates]:
             key = (
                 cand.direction,
                 int(round(cand.dv_mps * 1000)),
@@ -772,7 +781,7 @@ class AvoidanceSimulator:
                         ctx.cov_secondary,
                         pre_pc_override=ctx.pre_pc,
                         propagation_step_seconds=_FAST_OPT_STEP_SECONDS,
-                        post_tca_pad_hours=_FAST_OPT_POST_PAD_HOURS,
+                        post_tca_pad_hours=_POST_PAD_HOURS,
                         store_post_trajectory=False,
                     )
                 except (ValueError, RuntimeError):
@@ -807,6 +816,8 @@ class AvoidanceSimulator:
         winner_score = float("inf")
         winner_diag: tuple[float, float, int, float] | None = None
         for cand in finalists:
+            if cand.score >= winner_score:
+                break  # Safety only ever adds to the score, so no later one can win.
             hard_unsafe, penalty, worst_miss, worst_pc, evaluated = _evaluate_candidate_safety(cand)
             combined_score = cand.score + penalty
             logger.info(
@@ -851,7 +862,7 @@ class AvoidanceSimulator:
             cov_d, cov_i,
             pre_pc_override=pre_pc_ref,
             propagation_step_seconds=_FINAL_PATH_STEP_SECONDS,
-            post_tca_pad_hours=_FINAL_PATH_POST_PAD_HOURS,
+            post_tca_pad_hours=_POST_PAD_HOURS,
             store_post_trajectory=True,
         )
         _update_progress("finalizing", "Persisting optimization results", done=1, total=1, force=True)
@@ -908,7 +919,7 @@ class AvoidanceSimulator:
             return samples[:fallback_n]
 
         nominal_traj = None
-        nominal_hours = winner.burn_lead_hours + max(1.0, _FINAL_PATH_POST_PAD_HOURS)
+        nominal_hours = winner.burn_lead_hours + max(1.0, _POST_PAD_HOURS)
         try:
             nominal_traj = apply_impulsive_burn_sgp4(
                 defended_tle.line1,
@@ -982,47 +993,38 @@ class AvoidanceSimulator:
         cov_i,
         pre_pc_ref: float | None,
     ) -> Optional[_CandidateScore]:
-        """Stage B: local continuous refinement using Nelder-Mead.
-
-        Optimizes [dv_magnitude, burn_lead_hours] around a coarse candidate.
-        """
+        """Stage B: find the best burn size between nothing and a little over the coarse one."""
         rtn_unit = BURN_DIRECTIONS[candidate.direction]
+        opt_lead = min(candidate.burn_lead_hours, max_lead_h)
 
-        def objective(params):
-            dv, lead_h = params
-            if dv < 0.01 or dv > max_dv or lead_h < 1.0 or lead_h > max_lead_h:
-                return 100.0
+        def objective(dv: float) -> float:
             try:
                 result = simulate_maneuver(
                     defended_tle.line1, defended_tle.line2,
                     intruder_tle.line1, intruder_tle.line2,
-                    tca, float(dv), candidate.direction, float(lead_h),
+                    tca, float(dv), candidate.direction, opt_lead,
                     cov_d, cov_i,
                     pre_pc_override=pre_pc_ref,
                     propagation_step_seconds=_FAST_OPT_STEP_SECONDS,
-                    post_tca_pad_hours=_FAST_OPT_POST_PAD_HOURS,
+                    post_tca_pad_hours=_POST_PAD_HOURS,
                     store_post_trajectory=False,
                 )
-                miss_improvement = -(result.post_miss_distance_km - tca.miss_distance_km)
-                score = -weight_miss * miss_improvement + weight_dv * (dv / max_dv)
-                if result.post_pc > 1e-3:
-                    score += 10.0
-                return score
+                score = _burn_score(
+                    result.post_miss_distance_km, dv / max_dv, weight_miss, weight_dv
+                )
+                return score + 10.0 if result.post_pc > 1e-3 else score
             except (ValueError, RuntimeError):
                 return 100.0
 
-        x0 = [candidate.dv_mps, candidate.burn_lead_hours]
-        res = minimize(
-            objective, x0, method="Nelder-Mead",
-            options={"maxiter": 30, "xatol": 0.01, "fatol": 0.001},
+        res = minimize_scalar(
+            objective,
+            bounds=(0.01, min(max_dv, candidate.dv_mps * 1.5)),
+            method="bounded",
+            options={"maxiter": 15, "xatol": 0.002},
         )
-
-        if not res.success and res.fun >= candidate.score:
+        if res.fun >= candidate.score:
             return None
-
-        opt_dv, opt_lead = float(res.x[0]), float(res.x[1])
-        opt_dv = max(0.01, min(opt_dv, max_dv))
-        opt_lead = max(1.0, min(opt_lead, max_lead_h))
+        opt_dv = float(res.x)
 
         # Evaluate at refined point
         try:
@@ -1033,7 +1035,7 @@ class AvoidanceSimulator:
                 cov_d, cov_i,
                 pre_pc_override=pre_pc_ref,
                 propagation_step_seconds=_FAST_OPT_STEP_SECONDS,
-                post_tca_pad_hours=_FAST_OPT_POST_PAD_HOURS,
+                post_tca_pad_hours=_POST_PAD_HOURS,
                 store_post_trajectory=False,
             )
         except (ValueError, RuntimeError):
