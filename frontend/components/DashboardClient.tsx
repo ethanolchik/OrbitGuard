@@ -20,6 +20,7 @@ import {
   refreshIngest,
 } from '../lib/api';
 import { AddSatelliteModal } from './AddSatelliteModal';
+import { CollisionExample } from './CollisionExample';
 import { CongestionChart } from './CongestionChart';
 import { EventReplayClient } from './EventReplayClient';
 import { GlobeView } from './GlobeView';
@@ -157,6 +158,7 @@ export function DashboardClient() {
   const [bands, setBands] = useState<{ altitude_band_km: string; object_count: number; conjunction_rate: number }[]>([]);
   const [showAtRiskOnly, setShowAtRiskOnly] = useState(false);
   const [showAddModal, setShowAddModal] = useState(false);
+  const [showExample, setShowExample] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [showMenu, setShowMenu] = useState(false);
@@ -204,6 +206,11 @@ export function DashboardClient() {
     const otherId = link.defended_norad_id === selectedId ? link.intruder_norad_id : link.defended_norad_id;
     return nameById.get(otherId) || `NORAD ${otherId}`;
   };
+
+  // Lets other pages link straight to the example: /?example=collision
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get('example') === 'collision') setShowExample(true);
+  }, []);
 
   useEffect(() => {
     async function load() {
@@ -398,6 +405,8 @@ export function DashboardClient() {
 
   const selectedSat = satellites.find((s) => s.norad_id === selectedId) ?? null;
   const atRiskCount = satellites.filter((s) => s.risk_tier === 'High' || s.risk_tier === 'Medium').length;
+
+  if (showExample) return <CollisionExample onClose={() => setShowExample(false)} />;
 
   return (
     <div style={{ position: 'fixed', inset: 0, background: '#000', overflow: 'hidden' }}>
@@ -747,6 +756,13 @@ export function DashboardClient() {
             ) : null}
           </div>
         </div>
+      )}
+
+      {/* ── Example: only while nothing is selected ───────────── */}
+      {selectedSat === null && (
+        <button className="btn-accent example-open" onClick={() => setShowExample(true)}>
+          ▶ Watch a real collision
+        </button>
       )}
 
       {/* ── Layer 5: Bottom-right legend ──────────────────────── */}

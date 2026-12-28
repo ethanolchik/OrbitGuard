@@ -91,7 +91,7 @@ function orderedAvoidancePoints(path: AvoidancePathSample[]): THREE.Vector3[] {
   return points.slice(0, MAX_SINGLE_TRACK_POINTS);
 }
 
-function Controls() {
+function Controls({ focus }: { focus?: [number, number, number] }) {
   const { camera, gl } = useThree();
   const ctrlRef = useRef<OrbitControls | null>(null);
 
@@ -101,17 +101,41 @@ function Controls() {
     ctrl.dampingFactor = 0.06;
     ctrl.minDistance = 1.4;
     ctrl.maxDistance = 14;
-    ctrl.autoRotate = true;
+    ctrl.autoRotate = !focus;
+    if (focus) {
+      // Look at the point of interest slightly from the side so both tracks are visible.
+      const view = new THREE.Vector3(...eciToScene(focus)).normalize();
+      const side = new THREE.Vector3(0, 1, 0).cross(view).normalize();
+      camera.position.copy(view.addScaledVector(side, 0.35).normalize().multiplyScalar(3.6 / Math.min(1, gl.domElement.clientWidth / gl.domElement.clientHeight)));
+    }
     ctrl.autoRotateSpeed = 0.4;
     ctrlRef.current = ctrl;
     return () => ctrl.dispose();
-  }, [camera, gl]);
+  }, [camera, gl, focus]);
 
   useFrame(() => {
     ctrlRef.current?.update();
   });
 
   return null;
+}
+
+function ImpactMarker({ position }: { position: [number, number, number] }) {
+  const ref = useRef<THREE.Mesh>(null);
+  const age = useRef(0);
+
+  useFrame((_, delta) => {
+    if (!ref.current) return;
+    age.current = Math.min(1, age.current + delta * 2);
+    ref.current.scale.setScalar(0.3 + 0.7 * (1 - (1 - age.current) ** 3));
+  });
+
+  return (
+    <mesh ref={ref} position={eciToScene(position)} scale={0.3}>
+      <sphereGeometry args={[0.09, 24, 24]} />
+      <meshBasicMaterial color="#ff6b6b" transparent opacity={0.45} depthWrite={false} />
+    </mesh>
+  );
 }
 
 function Earth() {
@@ -360,6 +384,24 @@ function SatDot({
   );
 }
 
+type GlobeViewProps = {
+  satellites: SatellitePosition[];
+  links: ConjunctionLink[];
+  orbitPath: [number, number, number][];
+  relatedOrbits: { norad_id: number; positions_km: [number, number, number][] }[];
+  avoidanceCurrentPath: AvoidancePathSample[];
+  avoidanceDeviatedPath: AvoidancePathSample[];
+  selectedId: number | null;
+  onSelect: (id: number | null) => void;
+  showAtRiskOnly: boolean;
+  /** Point the camera here (ECI km) and stop the slow rotation. */
+  focus?: [number, number, number];
+  /** Mark a collision here (ECI km). */
+  impact?: [number, number, number];
+  /** Replay view: true positions (no fanning out of overlaps) and solid tracks. */
+  exactPositions?: boolean;
+};
+
 function Scene({
   satellites,
   links,
@@ -370,17 +412,10 @@ function Scene({
   selectedId,
   onSelect,
   showAtRiskOnly,
-}: {
-  satellites: SatellitePosition[];
-  links: ConjunctionLink[];
-  orbitPath: [number, number, number][];
-  relatedOrbits: { norad_id: number; positions_km: [number, number, number][] }[];
-  avoidanceCurrentPath: AvoidancePathSample[];
-  avoidanceDeviatedPath: AvoidancePathSample[];
-  selectedId: number | null;
-  onSelect: (id: number | null) => void;
-  showAtRiskOnly: boolean;
-}) {
+  focus,
+  impact,
+  exactPositions = false,
+}: GlobeViewProps) {
   const sunLightRef = useRef<THREE.DirectionalLight>(null);
 
   useFrame(() => {
@@ -419,9 +454,10 @@ function Scene({
 
     const result = new Map<number, [number, number, number]>();
     for (const group of groups.values()) {
-      if (group.length === 1) {
-        const p = group[0].base;
-        result.set(group[0].sat.norad_id, [p.x, p.y, p.z]);
+      if (exactPositions || group.length === 1) {
+        for (const { sat, base } of group) {
+          result.set(sat.norad_id, [base.x, base.y, base.z]);
+        }
         continue;
       }
 
@@ -444,7 +480,7 @@ function Scene({
       });
     }
     return result;
-  }, [visible]);
+  }, [visible, exactPositions]);
 
   const posById = useMemo(() => {
     const map = new Map<number, THREE.Vector3>();
@@ -555,14 +591,17 @@ function Scene({
       <ambientLight intensity={0.3} />
       <directionalLight ref={sunLightRef} position={[5, 3, 5]} intensity={1.5} />
       <pointLight position={[-8, -4, -6]} intensity={0.3} color="#3a6aaa" />
-      <Controls />
+      <Controls focus={focus} />
       <Earth />
       <GridLines />
       <Atmosphere />
+      {impact && <ImpactMarker position={impact} />}
       {selectedId !== null && selectedTrack.points.length > 1 && (
         <OrbitTubeLinear points={selectedTrack.points} color={selectedTrack.color} opacity={selectedTrack.opacity} radius={0.008} />
       )}
-      {selectedId !== null && shouldShowRelatedTracks && relatedOrbitPoints.map((entry) => (
+      {selectedId !== null && shouldShowRelatedTracks && relatedOrbitPoints.map((entry) => exactPositions ? (
+        <OrbitTubeLinear key={`related-orbit-${entry.norad_id}`} points={entry.points} color="#ff6b6b" opacity={0.7} radius={0.008} />
+      ) : (
         <OrbitDashedLine
           key={`related-orbit-${entry.norad_id}`}
           points={entry.points}
@@ -594,31 +633,11 @@ function Scene({
   );
 }
 
-export function GlobeView({ satellites, links, orbitPath, relatedOrbits, avoidanceCurrentPath, avoidanceDeviatedPath, selectedId, onSelect, showAtRiskOnly }: {
-  satellites: SatellitePosition[];
-  links: ConjunctionLink[];
-  orbitPath: [number, number, number][];
-  relatedOrbits: { norad_id: number; positions_km: [number, number, number][] }[];
-  avoidanceCurrentPath: AvoidancePathSample[];
-  avoidanceDeviatedPath: AvoidancePathSample[];
-  selectedId: number | null;
-  onSelect: (id: number | null) => void;
-  showAtRiskOnly: boolean;
-}) {
+export function GlobeView({ onSelect, ...scene }: GlobeViewProps) {
   return (
     <div style={{ position: 'absolute', inset: 0 }}>
       <Canvas camera={{ position: [0, 1.5, 3.8], fov: 45 }} gl={{ antialias: true }} onPointerMissed={() => onSelect(null)}>
-        <Scene
-          satellites={satellites}
-          links={links}
-          orbitPath={orbitPath}
-          relatedOrbits={relatedOrbits}
-          avoidanceCurrentPath={avoidanceCurrentPath}
-          avoidanceDeviatedPath={avoidanceDeviatedPath}
-          selectedId={selectedId}
-          onSelect={onSelect}
-          showAtRiskOnly={showAtRiskOnly}
-        />
+        <Scene {...scene} onSelect={onSelect} />
       </Canvas>
     </div>
   );

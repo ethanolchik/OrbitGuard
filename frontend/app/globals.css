@@ -213,3 +213,52 @@ textarea:focus {
   color: var(--ink-muted);
   font-size: 0.82rem;
 }
+
+/* ─── Collision example ───────────────────────────────────── */
+
+.example { position: fixed; inset: 0; background: #000; overflow: hidden; }
+.example-globe { position: absolute; inset: 0; }
+.example-open { position: absolute; left: 20px; bottom: 20px; z-index: 15; padding: 0.7rem 1rem; }
+.example-close { position: absolute; top: 20px; left: 20px; z-index: 20; }
+
+.example-card {
+  position: absolute;
+  left: 20px;
+  bottom: 20px;
+  z-index: 15;
+  width: 370px;
+  padding: 18px 20px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-bright);
+  border-radius: 12px;
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  font-size: 0.86rem;
+  line-height: 1.5;
+}
+
+.example-card h1 { margin: 0 0 8px; font-size: 1.15rem; line-height: 1.25; }
+.example-card p { margin: 0; }
+.example-card .iridium { color: #7ad6ff; }
+.example-card .cosmos { color: #ff8a8a; }
+
+.example-readout { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 14px 0 10px; }
+.example-readout span,
+.example-card dt { display: block; font-size: 0.74rem; color: #93abc2; }
+.example-readout strong { font-size: 1.25rem; font-variant-numeric: tabular-nums; }
+
+.example-controls { display: flex; align-items: center; gap: 12px; }
+.example-controls button { min-width: 82px; }
+.example-controls input { flex: 1; min-width: 0; padding: 0; accent-color: var(--accent); }
+
+.example-card dl { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px; margin: 14px 0; }
+.example-card dd { margin: 0; font-weight: 600; }
+.example-card .example-note { color: #93abc2; font-size: 0.8rem; }
+
+@media (max-width: 640px) {
+  .example-open { bottom: 72px; }
+  .example-globe { inset: 56px 0 350px; }
+  .example-card { left: 10px; right: 10px; bottom: 10px; width: auto; padding: 14px 16px; font-size: 0.8rem; }
+  .example-card dl { grid-template-columns: repeat(4, auto); margin: 10px 0; }
+  .example-card dt { font-size: 0.66rem; }
+}
