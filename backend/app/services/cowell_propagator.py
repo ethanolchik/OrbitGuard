@@ -42,42 +42,36 @@ def _j2_j6_acceleration(r_vec: np.ndarray, config: PropagationConfig) -> np.ndar
 
     Reference: Vallado (2013), Eq. 8-25 through 8-30.
     """
-    r = np.linalg.norm(r_vec)
-    x, y, z = r_vec
-    r2 = r * r
-    z2 = z * z
-    re_over_r = R_EARTH_KM / r
-    mu_over_r2 = GM_EARTH_KM3_S2 / r2
-
     a = np.zeros(3)
-
     if not config.use_j2_j6:
         return a
 
+    r = np.linalg.norm(r_vec)
+    x, y, z = r_vec
+    s = z / r  # sine of geocentric latitude
+    s2 = s * s
+    re_over_r = R_EARTH_KM / r
+    mu_over_r3 = GM_EARTH_KM3_S2 / r**3
+
     # J2
-    fac = 1.5 * J2 * re_over_r**2
-    z2_r2 = z2 / r2
-    common_j2 = mu_over_r2 * fac / r
-    a[0] += common_j2 * x * (1.0 - 5.0 * z2_r2)
-    a[1] += common_j2 * y * (1.0 - 5.0 * z2_r2)
-    a[2] += common_j2 * z * (3.0 - 5.0 * z2_r2)
+    c2 = -1.5 * J2 * mu_over_r3 * re_over_r**2
+    a += c2 * np.array([x * (1 - 5 * s2), y * (1 - 5 * s2), z * (3 - 5 * s2)])
 
     # J3
-    fac3 = 0.5 * J3 * re_over_r**3
-    common_j3 = mu_over_r2 * fac3 / r
-    z_r = z / r
-    a[0] += common_j3 * x * (10.0 * z_r - 35.0 * z_r * z2_r2 / 1.0 - 3.0 * z_r)
-    # Simplified J3 contribution (Vallado Eq 8-27)
-    a[0] += common_j3 * 5.0 * x * (3.0 * z_r - 7.0 * z_r * z2_r2)
-    a[1] += common_j3 * 5.0 * y * (3.0 * z_r - 7.0 * z_r * z2_r2)
-    a[2] += common_j3 * (3.0 - 30.0 * z2_r2 + 35.0 * z2_r2 * z2_r2)
+    c3 = -2.5 * J3 * mu_over_r3 * re_over_r**3
+    a += c3 * np.array([
+        x * s * (3 - 7 * s2),
+        y * s * (3 - 7 * s2),
+        r * (6 * s2 - 7 * s2 * s2 - 0.6),
+    ])
 
     # J4
-    fac4 = -0.625 * J4 * re_over_r**4
-    common_j4 = mu_over_r2 * fac4 / r
-    a[0] += common_j4 * x * (3.0 - 42.0 * z2_r2 + 63.0 * z2_r2**2)
-    a[1] += common_j4 * y * (3.0 - 42.0 * z2_r2 + 63.0 * z2_r2**2)
-    a[2] += common_j4 * z * (15.0 - 70.0 * z2_r2 + 63.0 * z2_r2**2)
+    c4 = 1.875 * J4 * mu_over_r3 * re_over_r**4
+    a += c4 * np.array([
+        x * (1 - 14 * s2 + 21 * s2 * s2),
+        y * (1 - 14 * s2 + 21 * s2 * s2),
+        z * (5 - 70 / 3 * s2 + 21 * s2 * s2),
+    ])
 
     return a
 
