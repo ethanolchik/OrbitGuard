@@ -241,6 +241,7 @@ textarea:focus {
 .example-card p { margin: 0; }
 .example-card .iridium { color: #7ad6ff; }
 .example-card .cosmos { color: #ff8a8a; }
+.example-card .rerouted { color: #7fd183; }
 
 .example-readout { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 14px 0 10px; }
 .example-readout span,
@@ -253,11 +254,33 @@ textarea:focus {
 
 .example-card dl { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px; margin: 14px 0; }
 .example-card dd { margin: 0; font-weight: 600; }
+.example-reroute { width: 100%; margin-bottom: 12px; }
+
+.example-closeup {
+  position: absolute;
+  top: 20px;
+  right: 20px;
+  z-index: 15;
+  width: 260px;
+  margin: 0;
+  padding: 12px 14px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-bright);
+  border-radius: 12px;
+  font-size: 0.8rem;
+  text-align: center;
+}
+.example-closeup svg { display: block; width: 100%; margin: 6px 0; }
+.example-closeup strong { font-size: 1rem; }
+
 .example-card .example-note { color: #93abc2; font-size: 0.8rem; }
 
 @media (max-width: 640px) {
   .example-open { bottom: 72px; }
-  .example-globe { inset: 56px 0 350px; }
+  .example-globe { inset: 56px 0 395px; }
+  .example-closeup { top: 10px; right: 10px; width: 136px; padding: 8px; font-size: 0.66rem; }
+  .example-closeup strong { font-size: 0.8rem; }
+  .example-reroute { margin-bottom: 8px; }
   .example-card { left: 10px; right: 10px; bottom: 10px; width: auto; padding: 14px 16px; font-size: 0.8rem; }
   .example-card dl { grid-template-columns: repeat(4, auto); margin: 10px 0; }
   .example-card dt { font-size: 0.66rem; }
